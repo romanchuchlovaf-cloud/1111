@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: yandex-tcp-exit
+    runtime: node
+    plan: free
+    region: frankfurt
+    autoDeployTrigger: 'off'
+    buildCommand: node --check relay-server.js
+    startCommand: node relay-server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: RELAY_BIND
+        value: 0.0.0.0
+      - key: RELAY_SECRET
+        generateValue: true
+
