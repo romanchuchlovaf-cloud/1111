@@ -12,7 +12,14 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
   if (!secret || secret.length < 32) throw new Error('RELAY_SECRET must contain at least 32 characters');
   const sessions = new Map();
   function drop(id) { const s=sessions.get(id); if(s) {s.socket.destroy();sessions.delete(id);} }
-  const timer=setInterval(()=>{for(const [id,s] of sessions)if(Date.now()-s.ts>idleMs)drop(id);},10000);
+  let lastSnapshot='';
+  const timer=setInterval(()=>{
+    for(const [id,s] of sessions)if(Date.now()-s.ts>idleMs)drop(id);
+    if(sessions.size){
+      const snapshot=JSON.stringify([...sessions].map(([id,s])=>({id:id.slice(0,8),host:s.host,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,ended:s.ended,error:s.error})));
+      if(snapshot!==lastSnapshot){console.log('relay-counters '+snapshot);lastSnapshot=snapshot;}
+    }
+  },10000);
   timer.unref();
   const server=http.createServer(async(req,res)=>{
     let answer;
