@@ -17,7 +17,7 @@ function createMuxServer(){
    if(q.seq!==o.sendSeq)throw new Error('Multiplex write sequence mismatch');
    if(!Array.isArray(q.items)||q.items.length>64)throw new Error('Invalid multiplex batch');
    o.sendSeq++;
-   o.lastSend=Promise.resolve().then(()=>({ok:true,results:q.items.map(item=>{
+   o.lastSend=Promise.resolve().then(async()=>{const results=q.items.map(item=>{
     try{
      if(!validId(item.id))throw new Error('Invalid channel id');let s=o.channels.get(item.id);
      if(item.op==='c'){drop(o,item.id);return {id:item.id,ok:true};}
@@ -26,9 +26,9 @@ function createMuxServer(){
       if(total>=64)throw new Error('Session limit reached');
       if(typeof item.host!=='string'||!item.host||!Number.isInteger(item.port)||item.port<1||item.port>65535)throw new Error('Invalid destination');
       const socket=net.connect({host:item.host,port:item.port});socket.setNoDelay(true);
-      s={socket,chunks:[],size:0,credit:WINDOW,ended:false,error:null,opened:false,notified:false};o.channels.set(item.id,s);total++;
+      s={socket,chunks:[],size:0,credit:WINDOW,ended:false,error:null,opened:false,notified:false,ackPending:!!q.openAck};o.channels.set(item.id,s);total++;
       const timeout=setTimeout(()=>socket.destroy(new Error('TCP connect timeout')),15000);
-      socket.on('connect',()=>{clearTimeout(timeout);s.opened=true;o.wake?.();});
+      socket.on('connect',()=>{clearTimeout(timeout);s.opened=true;if(!s.ackPending)o.wake?.();});
       socket.on('data',data=>{s.chunks.push(data);s.size+=data.length;if(s.size>=MAX_PENDING)socket.pause();o.wake?.();});
       socket.on('end',()=>{s.ended=true;o.wake?.();});
       socket.on('error',e=>{s.error=e.message;s.ended=true;o.wake?.();});
@@ -46,7 +46,16 @@ function createMuxServer(){
      }
      return {id:item.id,ok:true};
     }catch(e){return {id:item.id,ok:false,error:e.message};}
-   })}));
+   });
+   if(q.openAck&&q.items.some(x=>x.op==='o')){
+    await new Promise(resolve=>setTimeout(resolve,20));
+    for(let i=0;i<q.items.length;i++)if(q.items[i].op==='o'){
+     const s=o.channels.get(q.items[i].id);if(!s)continue;s.ackPending=false;
+     if(s.opened){results[i].opened=true;s.notified=true;}
+     if(s.size||s.ended||!s.opened)o.wake?.();
+    }
+   }
+   return {ok:true,results};});
    return o.lastSend;
   }
   if(q.kind!=='poll')throw new Error('Unknown multiplex operation');
@@ -57,8 +66,9 @@ function createMuxServer(){
    const collect=()=>{
     if(finished)return;const events=[];let remaining=MAX_READ;
     for(const [id,s] of [...o.channels]){
+     if(s.ackPending)continue;
      let event={id},notify=false;
-     if(s.opened&&!s.notified){s.notified=true;event.opened=true;notify=true;}
+     if(s.opened){event.opened=true;if(!s.notified){s.notified=true;notify=true;}}
      const parts=[];let count=0,limit=Math.min(remaining,s.credit,MAX_READ);
      while(limit&&s.chunks.length){const head=s.chunks[0],n=Math.min(head.length,limit);parts.push(head.subarray(0,n));count+=n;limit-=n;s.size-=n;if(n===head.length)s.chunks.shift();else s.chunks[0]=head.subarray(n);}
      if(count){s.credit-=count;remaining-=count;event.data=Buffer.concat(parts).toString('base64url');notify=true;if(s.size<MAX_PENDING/2)s.socket.resume();}
