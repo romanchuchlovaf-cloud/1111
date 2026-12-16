@@ -5,7 +5,7 @@ function createMuxServer(){
  const owners=new Map();let total=0;
  function drop(owner,id){const s=owner.channels.get(id);if(s){owner.channels.delete(id);total--;s.socket.destroy();owner.wake?.();}}
  function dispose(owner){owner.closed=true;for(const id of [...owner.channels.keys()])drop(owner,id);owner.wake?.();}
- const timer=setInterval(()=>{for(const [id,o] of owners)if(Date.now()-o.time>45000){dispose(o);owners.delete(id);}},10000);timer.unref();
+ const timer=setInterval(()=>{for(const [id,o] of owners)if(Date.now()-o.time>300000){dispose(o);owners.delete(id);}},10000);timer.unref();
  function ownerFor(id){
   let o=owners.get(id);if(!o){if(owners.size>=16)throw new Error('Client limit reached');o={channels:new Map(),sendSeq:0,pollSeq:0,lastSend:null,lastPoll:null,time:Date.now(),wake:null};owners.set(id,o);}o.time=Date.now();return o;
  }
