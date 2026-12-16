@@ -3,6 +3,9 @@ const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
 const MAX_CHUNK = 2048, MAX_PENDING = 1024 * 1024;
+// Requests remain small enough for the translator URL. Responses have no such
+// URL limit: drain a full TLS flight instead of splitting it into 2 KiB RPCs.
+const MAX_READ = 64 * 1024;
 function mac(secret, text) { return crypto.createHmac('sha256', secret).update(text).digest('hex'); }
 function equal(a, b) { const x=Buffer.from(a||''), y=Buffer.from(b||''); return x.length===y.length && crypto.timingSafeEqual(x,y); }
 function createRelayServer({secret, idleMs = 120000} = {}) {
@@ -21,15 +24,19 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
       if(encoded.length>32768||!equal(mac(secret,encoded),sig)) {res.writeHead(403);return res.end('Authentication failed');}
       const q=JSON.parse(Buffer.from(encoded,'base64url').toString());
       if(!Number.isFinite(q.time)||Math.abs(Date.now()-q.time)>60000||!/^[a-f0-9]{32}$/.test(q.id)) throw new Error('Invalid or expired request');
+      if(q.op==='status') {
+        answer={ok:true,version:2,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
+      } else {
       let s=sessions.get(q.id);
       if(q.op==='open') {
         if(!s) {
           if(sessions.size>=64)throw new Error('Session limit reached');
           if(typeof q.host!=='string'||!q.host||!Number.isInteger(q.port)||q.port<1||q.port>65535)throw new Error('Invalid destination');
           const socket=net.connect({host:q.host,port:q.port});
-          s={socket,ts:Date.now(),chunks:[],size:0,ended:false,error:null,writeSeq:0,readSeq:0,lastRead:null};
+          socket.setNoDelay(true);
+          s={socket,host:q.host,port:q.port,received:0,written:0,delivered:0,ts:Date.now(),chunks:[],size:0,ended:false,error:null,writeSeq:0,readSeq:0,lastRead:null};
           sessions.set(q.id,s);
-          socket.on('data',b=>{s.chunks.push(b);s.size+=b.length;if(s.size>=MAX_PENDING)socket.pause();});
+          socket.on('data',b=>{s.chunks.push(b);s.size+=b.length;s.received+=b.length;if(s.size>=MAX_PENDING)socket.pause();});
           socket.on('end',()=>s.ended=true);
           socket.on('close',()=>s.ended=true);
           socket.on('error',e=>{s.error=e.message;s.ended=true;});
@@ -41,6 +48,8 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
         }
         s.ts=Date.now();await s.ready;answer={ok:true};
       } else {
+        if(!s&&q.op==='close'){answer={ok:true};}
+        else {
         if(!s)throw new Error('Session expired');
         s.ts=Date.now();
         if(q.op==='write') {
@@ -50,7 +59,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
             const data=Buffer.from(q.data||'','base64url');
             if(data.length>MAX_CHUNK)throw new Error('Chunk too large');
             if(s.ended)throw new Error(s.error||'TCP connection closed');
-            s.lastWrite=new Promise((resolve,reject)=>s.socket.write(data,e=>e?reject(e):resolve()));
+            s.lastWrite=new Promise((resolve,reject)=>s.socket.write(data,e=>{if(e)reject(e);else{s.written+=data.length;resolve();}}));
             s.writeSeq++;
             await s.lastWrite;answer={ok:true,seq:q.seq};
           }
@@ -64,10 +73,14 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
             for(let i=0;i<10&&!s.size&&!s.ended;i++)await new Promise(r=>setTimeout(r,50));
             let data=Buffer.alloc(0);
             if(s.size) {
-              const head=s.chunks[0], take=Math.min(head.length,MAX_CHUNK);
-              data=head.subarray(0,take);
-              if(take===head.length)s.chunks.shift();else s.chunks[0]=head.subarray(take);
-              s.size-=take;if(s.size<MAX_PENDING/2)s.socket.resume();
+              const parts=[];let remaining=MAX_READ;
+              while(remaining&&s.chunks.length){
+                const head=s.chunks[0],take=Math.min(head.length,remaining);
+                parts.push(head.subarray(0,take));remaining-=take;s.size-=take;
+                if(take===head.length)s.chunks.shift();else s.chunks[0]=head.subarray(take);
+              }
+              data=Buffer.concat(parts);s.delivered+=data.length;
+              if(s.size<MAX_PENDING/2)s.socket.resume();
             }
             return {ok:true,seq:q.seq,data:data.toString('base64url'),eof:s.ended&&!s.size,error:s.error};
             })();
@@ -76,6 +89,8 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
         } else if(q.op==='end') {s.socket.end();answer={ok:true};}
         else if(q.op==='close') {drop(q.id);answer={ok:true};}
         else throw new Error('Unknown operation');
+        }
+      }
       }
     } catch(e) {answer={ok:false,error:e.message};}
     const data=Buffer.from(JSON.stringify(answer)).toString('base64url');
@@ -89,5 +104,4 @@ if(require.main===module) {
   const server=createRelayServer({secret:process.env.RELAY_SECRET});
   server.listen(Number(process.env.RELAY_PORT||process.env.PORT||9090),process.env.RELAY_BIND||'127.0.0.1',()=>console.log('TCP relay listening; expose /rpc through public HTTPS'));
 }
-module.exports={createRelayServer,mac,equal,MAX_CHUNK};
-
+module.exports={createRelayServer,mac,equal,MAX_CHUNK,MAX_READ};
