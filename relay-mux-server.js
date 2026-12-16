@@ -34,6 +34,7 @@ function createMuxServer(){
       socket.on('error',e=>{s.error=e.message;s.ended=true;o.wake?.();});
       socket.on('close',()=>{clearTimeout(timeout);s.ended=true;o.wake?.();});
      }else{
+      if(!s&&item.op==='r')return {id:item.id,ok:true};
       if(!s)throw new Error('Session expired');
       if(item.op==='w'){
        const data=Buffer.from(item.data||'','base64url');if(data.length>1536)throw new Error('Chunk too large');
