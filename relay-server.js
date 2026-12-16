@@ -2,6 +2,7 @@
 const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
+const {createMuxServer}=require('./relay-mux-server');
 const MAX_CHUNK = 2048, MAX_PENDING = 1024 * 1024;
 // Requests remain small enough for the translator URL. Responses have no such
 // URL limit: drain a full TLS flight instead of splitting it into 2 KiB RPCs.
@@ -11,6 +12,7 @@ function equal(a, b) { const x=Buffer.from(a||''), y=Buffer.from(b||''); return 
 function createRelayServer({secret, idleMs = 120000} = {}) {
   if (!secret || secret.length < 32) throw new Error('RELAY_SECRET must contain at least 32 characters');
   const sessions = new Map();
+  const mux=createMuxServer();
   async function drain(s,waitMs=500) {
     if(!s.size&&!s.ended)await new Promise(resolve=>{
       const events=['data','end','close','error'];
@@ -50,7 +52,9 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
       if(encoded.length>32768||!equal(mac(secret,encoded),sig)) {res.writeHead(403);return res.end('Authentication failed');}
       const q=JSON.parse(Buffer.from(encoded,'base64url').toString());
       if(!Number.isFinite(q.time)||Math.abs(Date.now()-q.time)>60000||!/^[a-f0-9]{32}$/.test(q.id)) throw new Error('Invalid or expired request');
-      if(q.op==='status') {
+      if(q.op==='capabilities')answer={ok:true,mux:true};
+      else if(q.op==='mux')answer=await mux.handle(q);
+      else if(q.op==='status') {
         answer={ok:true,version:4,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,exchangeSeq:s.exchangeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
       } else {
       let s=sessions.get(q.id);
@@ -126,7 +130,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
     res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store, private'});
     res.end('<!doctype html><html><body><pre id="wl-rpc" translate="no">'+data+'.'+mac(secret,data)+'</pre></body></html>');
   });
-  server.on('close',()=>{clearInterval(timer);for(const id of sessions.keys())drop(id);});
+  server.on('close',()=>{mux.close();clearInterval(timer);for(const id of sessions.keys())drop(id);});
   return server;
 }
 if(require.main===module) {
