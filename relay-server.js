@@ -11,11 +11,11 @@ function equal(a, b) { const x=Buffer.from(a||''), y=Buffer.from(b||''); return 
 function createRelayServer({secret, idleMs = 120000} = {}) {
   if (!secret || secret.length < 32) throw new Error('RELAY_SECRET must contain at least 32 characters');
   const sessions = new Map();
-  async function drain(s) {
+  async function drain(s,waitMs=500) {
     if(!s.size&&!s.ended)await new Promise(resolve=>{
       const events=['data','end','close','error'];
       const finish=()=>{clearTimeout(timer);for(const event of events)s.socket.removeListener(event,finish);resolve();};
-      const timer=setTimeout(finish,500);
+      const timer=setTimeout(finish,waitMs);
       for(const event of events)s.socket.once(event,finish);
     });
     // Drain packets received in this event-loop turn together.
@@ -51,7 +51,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
       const q=JSON.parse(Buffer.from(encoded,'base64url').toString());
       if(!Number.isFinite(q.time)||Math.abs(Date.now()-q.time)>60000||!/^[a-f0-9]{32}$/.test(q.id)) throw new Error('Invalid or expired request');
       if(q.op==='status') {
-        answer={ok:true,version:3,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,exchangeSeq:s.exchangeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
+        answer={ok:true,version:4,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,exchangeSeq:s.exchangeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
       } else {
       let s=sessions.get(q.id);
       if(q.op==='open') {
@@ -72,7 +72,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
             socket.once('error',e=>{clearTimeout(timeout);reject(e);});
           });
         }
-        s.ts=Date.now();await s.ready;answer={ok:true,exchange:true};
+        s.ts=Date.now();await s.ready;answer={ok:true,exchange:true,longPollMs:15000};
       } else {
         if(!s&&q.op==='close'){answer={ok:true};}
         else {
@@ -91,7 +91,8 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
                 await new Promise((resolve,reject)=>s.socket.write(outgoing,e=>e?reject(e):resolve()));
                 s.written+=outgoing.length;
               }
-              return {ok:true,seq:q.seq,...await drain(s)};
+              const waitMs=Number.isInteger(q.waitMs)?Math.min(15000,Math.max(0,q.waitMs)):500;
+              return {ok:true,seq:q.seq,...await drain(s,waitMs)};
             })();
             answer=await s.lastExchange;
           }
