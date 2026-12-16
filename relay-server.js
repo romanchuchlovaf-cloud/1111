@@ -11,12 +11,31 @@ function equal(a, b) { const x=Buffer.from(a||''), y=Buffer.from(b||''); return 
 function createRelayServer({secret, idleMs = 120000} = {}) {
   if (!secret || secret.length < 32) throw new Error('RELAY_SECRET must contain at least 32 characters');
   const sessions = new Map();
+  async function drain(s) {
+    if(!s.size&&!s.ended)await new Promise(resolve=>{
+      const events=['data','end','close','error'];
+      const finish=()=>{clearTimeout(timer);for(const event of events)s.socket.removeListener(event,finish);resolve();};
+      const timer=setTimeout(finish,500);
+      for(const event of events)s.socket.once(event,finish);
+    });
+    // Drain packets received in this event-loop turn together.
+    if(s.size)await new Promise(resolve=>setImmediate(resolve));
+    const parts=[];let remaining=MAX_READ;
+    while(remaining&&s.chunks.length){
+      const head=s.chunks[0],take=Math.min(head.length,remaining);
+      parts.push(head.subarray(0,take));remaining-=take;s.size-=take;
+      if(take===head.length)s.chunks.shift();else s.chunks[0]=head.subarray(take);
+    }
+    const data=Buffer.concat(parts);s.delivered+=data.length;
+    if(s.size<MAX_PENDING/2)s.socket.resume();
+    return {data:data.toString('base64url'),eof:s.ended&&!s.size,error:s.error};
+  }
   function drop(id) { const s=sessions.get(id); if(s) {s.socket.destroy();sessions.delete(id);} }
   let lastSnapshot='';
   const timer=setInterval(()=>{
     for(const [id,s] of sessions)if(Date.now()-s.ts>idleMs)drop(id);
     if(sessions.size){
-      const snapshot=JSON.stringify([...sessions].map(([id,s])=>({id:id.slice(0,8),host:s.host,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,ended:s.ended,error:s.error})));
+      const snapshot=JSON.stringify([...sessions].map(([id,s])=>({id:id.slice(0,8),host:s.host,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,exchangeSeq:s.exchangeSeq,ended:s.ended,error:s.error})));
       if(snapshot!==lastSnapshot){console.log('relay-counters '+snapshot);lastSnapshot=snapshot;}
     }
   },10000);
@@ -32,7 +51,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
       const q=JSON.parse(Buffer.from(encoded,'base64url').toString());
       if(!Number.isFinite(q.time)||Math.abs(Date.now()-q.time)>60000||!/^[a-f0-9]{32}$/.test(q.id)) throw new Error('Invalid or expired request');
       if(q.op==='status') {
-        answer={ok:true,version:2,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
+        answer={ok:true,version:3,maxRead:MAX_READ,sessions:[...sessions].map(([id,s])=>({id,host:s.host,port:s.port,received:s.received,written:s.written,delivered:s.delivered,buffered:s.size,readSeq:s.readSeq,writeSeq:s.writeSeq,exchangeSeq:s.exchangeSeq,ended:s.ended,error:s.error,idleMs:Date.now()-s.ts}))};
       } else {
       let s=sessions.get(q.id);
       if(q.op==='open') {
@@ -41,7 +60,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
           if(typeof q.host!=='string'||!q.host||!Number.isInteger(q.port)||q.port<1||q.port>65535)throw new Error('Invalid destination');
           const socket=net.connect({host:q.host,port:q.port});
           socket.setNoDelay(true);
-          s={socket,host:q.host,port:q.port,received:0,written:0,delivered:0,ts:Date.now(),chunks:[],size:0,ended:false,error:null,writeSeq:0,readSeq:0,lastRead:null};
+          s={socket,host:q.host,port:q.port,received:0,written:0,delivered:0,ts:Date.now(),chunks:[],size:0,ended:false,error:null,writeSeq:0,readSeq:0,lastRead:null,exchangeSeq:0,lastExchange:null};
           sessions.set(q.id,s);
           socket.on('data',b=>{s.chunks.push(b);s.size+=b.length;s.received+=b.length;if(s.size>=MAX_PENDING)socket.pause();});
           socket.on('end',()=>s.ended=true);
@@ -53,13 +72,30 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
             socket.once('error',e=>{clearTimeout(timeout);reject(e);});
           });
         }
-        s.ts=Date.now();await s.ready;answer={ok:true};
+        s.ts=Date.now();await s.ready;answer={ok:true,exchange:true};
       } else {
         if(!s&&q.op==='close'){answer={ok:true};}
         else {
         if(!s)throw new Error('Session expired');
         s.ts=Date.now();
-        if(q.op==='write') {
+        if(q.op==='exchange') {
+          if(q.seq===s.exchangeSeq-1&&s.lastExchange)answer=await s.lastExchange;
+          else {
+            if(!Number.isInteger(q.seq)||q.seq!==s.exchangeSeq)throw new Error('Exchange sequence mismatch');
+            const outgoing=Buffer.from(q.data||'','base64url');
+            if(outgoing.length>MAX_CHUNK)throw new Error('Chunk too large');
+            s.exchangeSeq++;
+            s.lastExchange=(async()=>{
+              if(outgoing.length){
+                if(s.ended)throw new Error(s.error||'TCP connection closed');
+                await new Promise((resolve,reject)=>s.socket.write(outgoing,e=>e?reject(e):resolve()));
+                s.written+=outgoing.length;
+              }
+              return {ok:true,seq:q.seq,...await drain(s)};
+            })();
+            answer=await s.lastExchange;
+          }
+        } else if(q.op==='write') {
           if(q.seq===s.writeSeq-1&&s.lastWrite){await s.lastWrite;answer={ok:true,seq:q.seq};}
           else {
             if(q.seq!==s.writeSeq)throw new Error('Write sequence mismatch');
@@ -75,22 +111,7 @@ function createRelayServer({secret, idleMs = 120000} = {}) {
           else {
             if(q.seq!==s.readSeq)throw new Error('Read sequence mismatch');
             s.readSeq++;
-            s.lastRead=(async()=>{
-            // Short bounded wait; a unique URL prevents translator cache reuse.
-            for(let i=0;i<10&&!s.size&&!s.ended;i++)await new Promise(r=>setTimeout(r,50));
-            let data=Buffer.alloc(0);
-            if(s.size) {
-              const parts=[];let remaining=MAX_READ;
-              while(remaining&&s.chunks.length){
-                const head=s.chunks[0],take=Math.min(head.length,remaining);
-                parts.push(head.subarray(0,take));remaining-=take;s.size-=take;
-                if(take===head.length)s.chunks.shift();else s.chunks[0]=head.subarray(take);
-              }
-              data=Buffer.concat(parts);s.delivered+=data.length;
-              if(s.size<MAX_PENDING/2)s.socket.resume();
-            }
-            return {ok:true,seq:q.seq,data:data.toString('base64url'),eof:s.ended&&!s.size,error:s.error};
-            })();
+            s.lastRead=drain(s).then(result=>({ok:true,seq:q.seq,...result}));
             answer=await s.lastRead;
           }
         } else if(q.op==='end') {s.socket.end();answer={ok:true};}
