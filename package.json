@@ -1,0 +1,11 @@
+{
+  "name": "yandex-tcp-exit",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node relay-server.js"
+  },
+  "engines": {
+    "node": "24.24.0"
+  }
+}
